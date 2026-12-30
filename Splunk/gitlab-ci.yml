@@ -1,0 +1,45 @@
+upload_lookups:
+  tags: [deployer]
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^push-.+$/'
+  resource_group: splunk-lookups
+  script:
+    - |
+      set -euo pipefail
+      base="${SPLUNK_BASE_URL:?}/servicesNS"
+      defs="$base/nobody/search/data/transforms/lookups"
+      api() { curl -sS -k -u "${SPLUNK_USER:?}:${SPLUNK_PASS:?}" "$@"; }
+
+      for path in lookup/*.csv; do
+        file=${path##*/}
+        [[ $file =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.csv$ && -f $path && ! -L $path ]] || exit 1;
+        name="${file%.csv}"
+        match=$(head -n 1 "$path" | tr -d '\r"' | sed 's/,/), WILDCARD(/g;s/^/WILDCARD(/; s/$/)/')
+        echo "Uploading $path -> $name"
+        csv=$(sed 's/\r$//; s/\\/\\\\/g; s/"/\\"/g' < "$path")
+        spl="| makeresults format=csv data=\"$csv\" | outputlookup append=false override_if_empty=false create_context=app $file"
+        api -f "$base/$SPLUNK_USER/search/search/jobs" \
+          -d exec_mode=oneshot -d output_mode=json --data-urlencode "search=$spl | stats count AS written" |
+          jq -e '.messages[]?, (.results[0].written | tonumber) > 0'
+
+        code=$(api -o /dev/null -w "%{http_code}" "$defs/$name")
+        case "$code" in
+          200) api -f "$defs/$name" -d "filename=$file" >/dev/null ;;
+          404) api -f "$defs" -d "name=$name" -d "filename=$file" >/dev/null ;;
+          *) echo "Definition check failed: HTTP $code"; exit 1 ;;
+        esac
+        api --fail-with-body "$base/nobody/search/configs/conf-transforms/$name" -d "case_sensitive_match=false" --data-urlencode "match_type=$match" > /dev/null
+
+        macro="${file%.csv}"
+        macro="${macro%_lookup}_filter"
+        fields=$(head -n 1 "$path" | tr -d '\r"' | tr ',' ' ')
+        definition="lookup $name $fields OUTPUT ${fields%% *} as whitelist | where isnull(whitelist)"
+        url="$base/nobody/DA-ESS-ContentUpdate/configs/conf-macros"
+        code=$(api -o /dev/null -w "%{http_code}" "$url/$macro")
+        case "$code" in
+          200) api -f "$url/$macro" --data-urlencode "definition=$definition" > /dev/null ;;
+          404) api -f "$url" -d "name=$macro" --data-urlencode "definition=$definition" > /dev/null ;;
+          *) exit 1 ;;
+        esac
+        echo "OK: $name"
+      done
